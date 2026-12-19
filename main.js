@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { FaceLandmarker, PoseLandmarker, HandLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 // ======================= НАСТРОЙКИ =======================
 // Если что-то двигается наоборот, меняй знаки (1 и -1) здесь
@@ -111,6 +112,14 @@ addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight);
 });
 
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enabled = false;   // включается только в позе «сидя»
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.minDistance = 1.5;
+controls.maxDistance = 8;
+controls.target.set(0, 0.85, 0);
+
 // ======================= ИНТЕРФЕЙС =======================
 const video = $('video'), cameraButton = $('cameraButton'), calibrateButton = $('calibrateButton');
 const resetButton = $('resetButton'), bgButton = $('bgButton'), bodyButton = $('bodyButton');
@@ -215,6 +224,8 @@ $('fileInput').onchange = (e) => {
       if (o.isMesh && o.morphTargetDictionary?.Fcl_MTH_Joy !== undefined) faceMeshes.push(o);
     });
     torsoBones = ['spine', 'chest', 'upperChest'].map(bone).filter(Boolean);
+
+        setupRig();
 
     // Диагностика модели
     const fingers = ['left', 'right']
@@ -424,7 +435,7 @@ function applyBodyPosition(shapes) {
   for (const k of ['headX', 'headY', 'headZ']) neutral[k] ??= shapes[k];
   posTarget.set(
     limit((shapes.headX - neutral.headX) * POS_SIGN.x * POS_GAIN.x, POS_MAX.x),
-    limit((shapes.headY - neutral.headY) * POS_SIGN.y * POS_GAIN.y, POS_MAX.y),
+    limit((shapes.headY - neutral.headY) * POS_SIGN.y * POS_GAIN.y, POS_MAX.y) * (sit.on ? 0 : 1),
     limit((shapes.headZ - neutral.headZ) * POS_SIGN.z * POS_GAIN.z, POS_MAX.z)
   );
   vrm.scene.position.lerp(posTarget, POS_SMOOTH);
@@ -581,8 +592,8 @@ function applyFingers(s) {
   for (const [finger, start, parts] of FINGERS) {
     const thumb = finger === 'Thumb', p = [0, start, start + 1, start + 2, start + 3];
     parts.forEach((jointName, j) => {
-      let curl = fist ? 1.2 : 0.15, spread = 0;
-      if (lm && !fist) {
+      let curl = fist ? 1.2 : sit.on ? SIT_POSE.fingerCurl : 0.15, spread = 0;
+      if (lm && !fist && !sit.on) {
         seg(lm, p, j, va);
         seg(lm, p, j + 1, vb);
         curl = limit(va.angleTo(vb) - (thumb ? THUMB.rest[j] : FINGER_DEAD), FINGER_MAX, 0);
@@ -676,6 +687,138 @@ function applyFace(result) {
   }
 }
 
+// ======================= ПОЗА «СИДЯ» И ВЕТЕР =======================
+const SIT_POSE = {
+  hipsHeight: 0.1,            // высота таза над полом, доля от роста таза стоя
+  lean: 0.03,                 // наклон корпуса вперёд (почти прямая спина)
+  thighPitch: -1.35,          // бедро почти горизонтально вперёд
+  thighYaw: 0.85,             // колени разведены в стороны
+  shinYaw: 1.15,              // голени уходят назад и к центру (скрещены)
+  shinPitchUnder: 1.35,       // голень, которая внизу (левая)
+  shinPitchOver: 1.6,         // голень, которая сверху (правая)
+  footYaw: 1.2,
+  footPitch: 0.3,
+  fingerCurl: 0.3,            // расслабленные пальцы
+  upperArm: [0.35, -1, 0],    // плечо: вниз и чуть наружу
+  lowerArm: [0.3, -0.55, 0.75] // предплечье: вперёд и вниз, кисти на коленях
+};
+const WIND = { power: 0.5 };   // сила ветра. Слишком слабо или сильно: меняй
+
+const sit = { on: false, dirty: false, restHipsY: 0, thighLen: 0.4 };
+const wind = { on: localStorage.getItem('windOn') === '1', active: false, base: new Map() };
+const windVec = new THREE.Vector3(), windTmp = new THREE.Vector3();
+const sitButton = $('sitButton'), windButton = $('windButton');
+
+sitButton.onclick = () => {
+  sit.on = !sit.on;
+  sitButton.textContent = 'Поза: ' + (sit.on ? 'сидя' : 'стоя');
+  if (sit.on) {
+    sit.dirty = true;
+    pose = body = null;
+    hands = {};
+    controls.enabled = true;
+        controls.target.set(0, 0.45, 0);
+    camera.position.set(1.3, 0.7, 3.4);   // слегка сбоку
+  } else {
+    controls.enabled = false;
+    controls.target.set(0, 0.85, 0);
+    camera.position.set(0, 0.85, 4.2);
+  }
+  controls.update();
+};
+
+const updateWindButton = () => { windButton.textContent = 'Ветер: ' + (wind.on ? 'вкл' : 'выкл'); };
+updateWindButton();
+windButton.onclick = () => {
+  wind.on = !wind.on;
+  localStorage.setItem('windOn', wind.on ? '1' : '0');
+  updateWindButton();
+};
+
+// Запоминаем размеры и исходную физику модели
+function setupRig() {
+  vrm.scene.updateMatrixWorld(true);
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  bone('leftUpperLeg')?.getWorldPosition(a);
+  bone('leftLowerLeg')?.getWorldPosition(b);
+  sit.thighLen = a.distanceTo(b) || 0.4;
+  sit.restHipsY = bone('hips')?.position.y ?? 0;
+  sit.dirty = false;
+
+  wind.base.clear();
+  wind.active = false;
+  for (const j of vrm.springBoneManager?.joints ?? []) {
+    const s = j.settings;
+    if (!wind.base.has(s)) wind.base.set(s, { dir: s.gravityDir.clone(), power: s.gravityPower });
+  }
+}
+
+const SIT_SMOOTH = 0.15;
+function applySit() {
+  const hips = bone('hips');
+  if (hips) hips.position.y += (sit.restHipsY * SIT_POSE.hipsHeight - hips.position.y) * SIT_SMOOTH;
+
+  torsoBones.forEach((node, i) => {
+    steer(node, rot(SIT_POSE.lean * (i + 1) / torsoBones.length, 0, 0), SIT_SMOOTH);
+  });
+
+  for (const s of SIDES) {
+    const under = s.side === 1;   // левая нога снизу, правая сверху
+    steer(part(s, 'UpperLeg'), rot(SIT_POSE.thighPitch, s.side * SIT_POSE.thighYaw, 0), SIT_SMOOTH);
+    steer(part(s, 'LowerLeg'),
+      rot(under ? SIT_POSE.shinPitchUnder : SIT_POSE.shinPitchOver, s.side * SIT_POSE.shinYaw, 0), SIT_SMOOTH);
+    steer(part(s, 'Foot'), rot(SIT_POSE.footPitch, -s.side * SIT_POSE.footYaw, 0), SIT_SMOOTH);
+    steer(part(s, 'Shoulder'), rot(0, 0, 0), SIT_SMOOTH);
+
+    const [ux, uy, uz] = SIT_POSE.upperArm, [lx, ly, lz] = SIT_POSE.lowerArm;
+    dirUpper.set(ux * s.side, uy, uz);
+    dirLower.set(lx * s.side, ly, lz);
+    dirToQuat(s.side, dirUpper, upperQ);
+    dirToQuat(s.side, dirLower, lowerQ);
+    steer(part(s, 'UpperArm'), upperQ, SIT_SMOOTH);
+    steer(part(s, 'LowerArm'), lowerQ, SIT_SMOOTH);
+    steer(part(s, 'Hand'), lowerQ, SIT_SMOOTH);
+  }
+  sit.dirty = true;
+}
+
+// Вернуть ноги и таз на место после вставания
+function restoreSit() {
+  if (!sit.dirty) return;
+  const hips = bone('hips');
+  if (hips) hips.position.y += (sit.restHipsY - hips.position.y) * SIT_SMOOTH;
+  for (const s of SIDES) for (const n of ['UpperLeg', 'LowerLeg', 'Foot']) steer(part(s, n), rot(0, 0, 0), SIT_SMOOTH);
+  if (!hips || Math.abs(hips.position.y - sit.restHipsY) < 0.002) {
+    if (hips) hips.position.y = sit.restHipsY;
+    for (const s of SIDES) for (const n of ['UpperLeg', 'LowerLeg', 'Foot']) part(s, n)?.quaternion.identity();
+    sit.dirty = false;
+  }
+}
+
+// Ветер: к гравитации каждой косточки волос и одежды добавляется плавающая сила
+function applyWind(t) {
+  if (!wind.on && !wind.active) return;
+  const gust = 0.6 + 0.4 * Math.sin(t * 0.7) * Math.sin(t * 0.23 + 1);   // порывы
+  windVec.set(
+    (0.3 + 0.7 * Math.sin(t * 1.3)) * gust,
+    Math.sin(t * 2.1) * 0.15,
+    0.5 * Math.sin(t * 0.9 + 2) * gust
+  ).multiplyScalar(WIND.power);
+
+  for (const [s, b] of wind.base) {
+    if (wind.on) {
+      windTmp.copy(b.dir).multiplyScalar(b.power).add(windVec);
+      const len = windTmp.length();
+      s.gravityPower = len;
+      s.gravityDir.copy(len > 1e-6 ? windTmp.divideScalar(len) : b.dir);
+    } else {
+      s.gravityPower = b.power;
+      s.gravityDir.copy(b.dir);
+    }
+  }
+  wind.active = wind.on;
+}
+
 // ======================= ГЛАВНЫЙ ЦИКЛ =======================
 const clock = new THREE.Clock();
 let lastVideoTime = -1, errorShown = false;
@@ -684,7 +827,7 @@ function track() {
   if (!(faceTracker && video.readyState >= 2 && video.currentTime !== lastVideoTime)) return;
   lastVideoTime = video.currentTime;
 
-  if (bodyOn && (poseTracker || handTracker)) updatePose();   // тело первым: плечи и корпус свежие
+  if (bodyOn && !sit.on && (poseTracker || handTracker)) updatePose();   // тело первым: плечи и корпус свежие
   const result = faceTracker.detectForVideo(video, performance.now());
   if (vrm && result.faceBlendshapes.length) {
     lastFaceTime = performance.now();
@@ -703,13 +846,20 @@ function animate() {
         lastHeadZ = undefined;
       }
 
-      // Порядок важен: сначала туловище, потом то, что к нему прикреплено
-      updateTorsoTarget();
-      applyTorso();
-      SIDES.forEach(applyShoulder);
+           // Порядок важен: сначала туловище, потом то, что к нему прикреплено
+      if (sit.on) {
+        applySit();
+      } else {
+        restoreSit();
+        updateTorsoTarget();
+        applyTorso();
+        SIDES.forEach(applyShoulder);
+      }
       applyHead(faceLost ? LOST_SMOOTH : HEAD_SMOOTH);
-      SIDES.forEach(applyArm);
+      if (!sit.on) SIDES.forEach(applyArm);
       SIDES.forEach(applyFingers);   // после рук: нужна система координат ладони
+      applyWind(performance.now() / 1000);
+      
     }
   } catch (e) {   // ошибка не должна замораживать модель
     if (!errorShown) {
@@ -718,6 +868,7 @@ function animate() {
     }
   }
   vrm?.update(clock.getDelta());
+  if (controls.enabled) controls.update();
   renderer.render(scene, camera);
 }
 animate();
