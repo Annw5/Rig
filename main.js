@@ -122,7 +122,7 @@ controls.target.set(0, 0.85, 0);
 
 // ======================= ИНТЕРФЕЙС =======================
 const video = $('video'), cameraButton = $('cameraButton'), calibrateButton = $('calibrateButton');
-const resetButton = $('resetButton'), bgButton = $('bgButton'), bodyButton = $('bodyButton');
+const resetButton = $('resetButton'), bgButton = $('bgButton'), bodyButton = $('bodyButton'), micButton = $('micButton');
 const debugBox = $('debug'), exprBox = $('exprBox'), panel = $('panel');
 
 let fist = false, fingerCurl;   // F: тест кулака
@@ -608,6 +608,92 @@ function applyFingers(s) {
   }
 }
 
+// ======================= ЗВУК: РОТ ПО МИКРОФОНУ =======================
+// f1 / f2: полосы, где ищем форманты. *Range: при каких частотах считаем «минимум» и «максимум»
+const AUDIO = { f1: [200, 1000], f1Range: [350, 700], f2: [1000, 3000], f2Range: [1300, 2200], floor: 80 };
+const MOUTH_UP = 0.6, MOUTH_DOWN = 0.3;
+const voiceRange = autoRange(0.04, 0.998, 0.01);   // подстраивается под твою громкость
+const audio = { on: false, ctx: null, analyser: null, stream: null, wave: null, spec: null };
+
+async function startAudio() {
+  audio.stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false }
+  });
+  audio.ctx = new AudioContext();
+  await audio.ctx.resume();
+  audio.analyser = audio.ctx.createAnalyser();
+  audio.analyser.fftSize = 1024;
+  audio.analyser.smoothingTimeConstant = 0.4;
+  audio.ctx.createMediaStreamSource(audio.stream).connect(audio.analyser);   // в динамики не выводим, иначе эхо
+  audio.wave = new Float32Array(audio.analyser.fftSize);
+  audio.spec = new Uint8Array(audio.analyser.frequencyBinCount);
+}
+
+function stopAudio() {
+  audio.stream?.getTracks().forEach((t) => t.stop());
+  audio.ctx?.close();
+  audio.stream = audio.ctx = audio.analyser = null;
+  if (vrm) for (const n of ['aa', 'ee', 'ou', 'oh']) vrm.expressionManager.setValue(n, 0);
+}
+
+// Центр масс спектра в полосе [lo, hi] Гц: грубая оценка форманты
+function centroid([lo, hi]) {
+  const hz = audio.ctx.sampleRate / audio.analyser.fftSize;
+  let sum = 0, weight = 0;
+  for (let i = Math.ceil(lo / hz); i <= Math.floor(hi / hz); i++) {
+    const w = Math.max(0, audio.spec[i] - AUDIO.floor);
+    sum += w * i * hz;
+    weight += w;
+  }
+  return weight > 0 ? sum / weight : (lo + hi) / 2;
+}
+const norm = (v, [min, max]) => clamp01((v - min) / (max - min));
+
+function applyAudio() {
+  if (!audio.analyser) return;
+
+  // Громкость (RMS) -> насколько открыт рот
+  audio.analyser.getFloatTimeDomainData(audio.wave);
+  let sq = 0;
+  for (const v of audio.wave) sq += v * v;
+  const volume = voiceRange.level(Math.sqrt(sq / audio.wave.length));
+
+  // Спектр -> какая гласная. F1 высокая = открытый рот, F2 высокая = «и/э»
+  audio.analyser.getByteFrequencyData(audio.spec);
+  const f1 = norm(centroid(AUDIO.f1), AUDIO.f1Range);
+  const f2 = norm(centroid(AUDIO.f2), AUDIO.f2Range);
+
+  const v = {
+    aa: f1,
+    ee: (1 - f1) * f2,
+    ou: (1 - f1) * (1 - f2),
+    oh: (1 - Math.abs(f1 - 0.5) * 2) * (1 - f2)
+  };
+  const total = v.aa + v.ee + v.ou + v.oh;
+  const k = total > 1 ? 1 / total : 1;
+  for (const name in v) setExpr(name, v[name] * k * volume, MOUTH_UP, MOUTH_DOWN);
+}
+
+micButton.onclick = async () => {
+  if (audio.on) {
+    audio.on = false;
+    stopAudio();
+    micButton.textContent = 'Звук рта: выкл';
+    return;
+  }
+  try {
+    micButton.disabled = true;
+    await startAudio();
+    audio.on = true;
+    micButton.textContent = 'Звук рта: вкл';
+  } catch (error) {
+    console.error(error);
+    alert('Не удалось включить микрофон: ' + (error?.name ?? '') + ' ' + (error?.message ?? ''));
+  } finally {
+    micButton.disabled = false;
+  }
+};
+
 // ======================= ПРИМЕНЯЕМ ЛИЦО =======================
 let debugCounter = 0;
 
@@ -794,6 +880,10 @@ function restoreSit() {
     sit.dirty = false;
   }
 }
+
+      SIDES.forEach(applyFingers);   // после рук: нужна система координат ладони
+      if (audio.on) applyAudio();
+      applyWind(performance.now() / 1000);
 
 // Ветер: к гравитации каждой косточки волос и одежды добавляется плавающая сила
 function applyWind(t) {
