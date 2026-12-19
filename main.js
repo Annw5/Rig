@@ -752,9 +752,11 @@ function applyFace(result) {
     vrm.lookAt.pitch = smooth('gazePitch', pitch * GAZE.pitch, t);
   }
 
-  // Рот и улыбка
-  setExpr('aa', jawRange.level((shapes.jawOpen ?? 0) - Math.min(neutral.jawOpen ?? 0, JAW_MAX_BASE)));
-  setExpr('ou', level(shapes, 'mouthPucker', RANGE.pucker));
+    // Рот и улыбка
+  if (!audio.on) {
+    setExpr('aa', jawRange.level((shapes.jawOpen ?? 0) - Math.min(neutral.jawOpen ?? 0, JAW_MAX_BASE)));
+    setExpr('ou', level(shapes, 'mouthPucker', RANGE.pucker));
+  }
   pairMorph('Fcl_MTH_Joy', level(shapes, 'mouthSmileLeft', RANGE.smile), level(shapes, 'mouthSmileRight', RANGE.smile));
 
   // Брови. «Домик» только когда внутренние края поднимаются сильнее внешних
@@ -881,10 +883,6 @@ function restoreSit() {
   }
 }
 
-      SIDES.forEach(applyFingers);   // после рук: нужна система координат ладони
-      if (audio.on) applyAudio();
-      applyWind(performance.now() / 1000);
-
 // Ветер: к гравитации каждой косточки волос и одежды добавляется плавающая сила
 function applyWind(t) {
   if (!wind.on && !wind.active) return;
@@ -948,6 +946,7 @@ function animate() {
       applyHead(faceLost ? LOST_SMOOTH : HEAD_SMOOTH);
       if (!sit.on) SIDES.forEach(applyArm);
       SIDES.forEach(applyFingers);   // после рук: нужна система координат ладони
+      if (audio.on) applyAudio();
       applyWind(performance.now() / 1000);
       
     }
